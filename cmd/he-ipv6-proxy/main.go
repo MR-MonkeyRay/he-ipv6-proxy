@@ -113,7 +113,7 @@ func runServe(ctx context.Context, cfgPath string) int {
 		}()
 	}
 
-	set := dedup.New(cfg.Dedup.TTL.Std())
+	set := dedup.NewBounded(cfg.Dedup.TTL.Std(), cfg.Dedup.MaxEntries)
 	rot := netx.New(cfg.Pool(), set, cfg.Network.DialTimeout.Std(), log)
 
 	if cfg.Runtime.SelfCheck {
@@ -182,7 +182,7 @@ func runDoctor(ctx context.Context, cfgPath string) int {
 		return fail(exitConfig, err)
 	}
 	log := logx.Console(cfg.Log.Level)
-	set := dedup.New(cfg.Dedup.TTL.Std())
+	set := dedup.NewBounded(cfg.Dedup.TTL.Std(), cfg.Dedup.MaxEntries)
 	rot := netx.New(cfg.Pool(), set, cfg.Network.DialTimeout.Std(), log)
 
 	ps := sysenv.Doctor(ctx, cfg, rot)

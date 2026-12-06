@@ -260,3 +260,17 @@ func TestValidateAllowCIDRs(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateDedupMaxEntries(t *testing.T) {
+	cfg := Default()
+	cfg.Network.IPv6Pool = "2001:db8::/64"
+	cfg.Auth = AuthConfig{Enabled: false}
+	cfg.Dedup.MaxEntries = 32
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted dedup.max_entries < 64")
+	}
+	cfg.Dedup.MaxEntries = 10000
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid dedup.max_entries rejected: %v", err)
+	}
+}

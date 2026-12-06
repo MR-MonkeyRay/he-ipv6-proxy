@@ -56,10 +56,11 @@ type AuthConfig struct {
 	Pass    string `toml:"pass"`
 }
 
-// DedupConfig holds the source-address reuse window.
+// DedupConfig holds the source-address reuse window and memory bound.
 type DedupConfig struct {
 	TTL           Duration `toml:"ttl"`
 	SweepInterval Duration `toml:"sweep_interval"`
+	MaxEntries    int      `toml:"max_entries"`
 }
 
 // LogConfig holds logging settings. Every line goes to stdout; when Dir and
@@ -118,6 +119,7 @@ func Default() *Config {
 		Dedup: DedupConfig{
 			TTL:           Duration(24 * time.Hour),
 			SweepInterval: Duration(5 * time.Minute),
+			MaxEntries:    1_000_000,
 		},
 		Log:     LogConfig{Level: "info", Dir: "log", File: "he-ipv6-proxy.log"},
 		Runtime: RuntimeConfig{SelfCheck: true},
@@ -212,6 +214,12 @@ func (c *Config) Validate() error {
 	}
 	if err := fillAndCheckDuration("dedup.sweep_interval", &c.Dedup.SweepInterval, defaults.Dedup.SweepInterval, time.Millisecond); err != nil {
 		return err
+	}
+	if c.Dedup.MaxEntries == 0 {
+		c.Dedup.MaxEntries = defaults.Dedup.MaxEntries
+	}
+	if c.Dedup.MaxEntries < 64 {
+		return fmt.Errorf("dedup.max_entries (%d) must be at least 64", c.Dedup.MaxEntries)
 	}
 
 	p, err := netip.ParsePrefix(c.Network.IPv6Pool)
