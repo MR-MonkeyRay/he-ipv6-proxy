@@ -1,74 +1,188 @@
-name: CI
+# CI & Release Pipeline:
+# - Non-main branches & pull requests: execute VERSION check, gofmt, go vet,
+#   ShellCheck, race-enabled unit tests, multi-arch packaging check, and CLI
+#   smoke verification only.
+# - main branch: after passing all checks and tests, inspect whether the current
+#   VERSION is already tagged and its GitHub Release archives are published; if
+#   missing, tag, package, and publish artifacts with a pure version title; if
+#   already published, pass cleanly as an idempotent no-op.
+name: CI & Release
 
 on:
   push:
-    branches: [main]
+    branches:
+      - '**'
+    tags-ignore:
+      - '**'
   pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
-    name: Test and vet
+  check-and-test:
+    name: Lint, Race Tests & Multi-Arch Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Check formatting
-        run: test -z "$(gofmt -l ./cmd ./internal)"
+      - name: Validate VERSION file format
+        run: |
+          set -euo pipefail
+          raw_ver="$(tr -d '[:space:]' < VERSION)"
+          if [[ -z "${raw_ver}" ]]; then
+            echo "::error::VERSION file is empty"
+            exit 1
+          fi
+          ver="v${raw_ver#v}"
+          if [[ ! "${ver}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version in VERSION: ${raw_ver}"
+            exit 1
+          fi
+          echo "Validated version: ${ver}"
 
-      - name: Run tests
-        run: CGO_ENABLED=1 go test -race -coverprofile=coverage.out ./...
+      - name: Run gofmt, go vet, and ShellCheck static analysis
+        run: |
+          set -euo pipefail
+          make fmt-check
+          make vet
+          shellcheck scripts/*.sh
 
-      - name: Run vet
-        run: go vet ./...
+      - name: Run race-enabled unit tests with coverage
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=1 go test -v -race -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -n 5
 
-  build:
-    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+      - name: Verify multi-platform builds and CLI smoke checks
+        run: |
+          set -euo pipefail
+          make build
+          ./bin/he-ipv6-proxy -version
+          ./bin/he-ipv6-proxy check-config -c config.example.toml
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/he-ipv6-proxy
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/he-ipv6-proxy
+          make package
+          (cd dist && sha256sum -c checksums.txt)
+
+  release-and-publish:
+    name: Check Tag & Publish Release (main only)
+    needs:
+      - check-and-test
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
+    permissions:
+      contents: write
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v7
         with:
-          go-version-file: go.mod
-          cache: true
+          fetch-depth: 0
 
-      - name: Build static binary
+      - name: Inspect VERSION tag and published release assets
+        id: check
         env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -o he-ipv6-proxy-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/he-ipv6-proxy
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          raw_ver="$(tr -d '[:space:]' < VERSION)"
+          ver="v${raw_ver#v}"
+          if [[ ! "${ver}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version in VERSION: ${raw_ver}"
+            exit 1
+          fi
 
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
+          commit_short="$(git rev-parse --short=12 HEAD)"
+          build_time="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+
+          tag_exists=false
+          if git ls-remote --exit-code --tags origin "refs/tags/${ver}" >/dev/null 2>&1; then
+            tag_exists=true
+          fi
+
+          release_exists=false
+          if gh release view "${ver}" >/dev/null 2>&1; then
+            asset_count="$(gh release view "${ver}" --json assets --jq '.assets | length')"
+            if [[ "${asset_count}" -ge 3 ]]; then
+              release_exists=true
+            fi
+          fi
+
+          {
+            echo "version=${ver}"
+            echo "commit_short=${commit_short}"
+            echo "build_time=${build_time}"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [[ "${tag_exists}" == "true" && "${release_exists}" == "true" ]]; then
+            echo "should_publish=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Version ${ver} is already tagged and release archives are published; skipping."
+            {
+              echo "### Release Check Passed (Already Published)"
+              echo "- Version \`${ver}\` already has Git tag and GitHub Release archives."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "should_publish=true" >> "${GITHUB_OUTPUT}"
+            echo "Publishing version ${ver} (tag_exists=${tag_exists}, release_exists=${release_exists})."
+          fi
+
+      - name: Set up Go for release packaging
+        if: steps.check.outputs.should_publish == 'true'
+        uses: actions/setup-go@v7
         with:
-          name: he-ipv6-proxy-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: he-ipv6-proxy-${{ matrix.goos }}-${{ matrix.goarch }}
-          if-no-files-found: error
-          retention-days: 7
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build multi-architecture release archives
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          GIT_COMMIT: ${{ steps.check.outputs.commit_short }}
+          BUILD_TIME: ${{ steps.check.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          make package
+          (cd dist && sha256sum -c checksums.txt)
+
+      - name: Create Git tag and publish GitHub Release artifacts
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${VERSION}" -m "Release ${VERSION}"
+            git push origin "refs/tags/${VERSION}"
+          fi
+
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release edit "${VERSION}" --title "${VERSION}"
+            gh release upload "${VERSION}" dist/* --clobber
+          else
+            gh release create "${VERSION}" dist/* \
+              --verify-tag \
+              --title "${VERSION}" \
+              --generate-notes
+          fi
