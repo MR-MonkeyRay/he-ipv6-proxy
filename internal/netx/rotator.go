@@ -45,30 +45,53 @@ func New(prefix netip.Prefix, set *dedup.Set, dialTimeout time.Duration, log *sl
 	}
 }
 
-// draw returns a random non-zero 64-bit interface identifier. Zero is excluded
-// because the all-zero IID is the RFC 4291 subnet-router anycast address.
+// isReservedIID reports whether s falls in an IPv6 interface-identifier range
+// reserved for anycast use:
+//   - 0x0000000000000000: RFC 4291 §2.6.1 Subnet-Router Anycast
+//   - 0xfdffffffffffff80..0xfdffffffffffffff: RFC 2526 / RFC 5453 Reserved Subnet Anycast (Modified EUI-64)
+//   - 0xffffffffffffff80..0xffffffffffffffff: RFC 2526 Reserved Subnet Anycast (non-EUI-64)
+func isReservedIID(s uint64) bool {
+	if s == 0 {
+		return true
+	}
+	if s&0xffffffffffffff80 == 0xfdffffffffffff80 {
+		return true
+	}
+	return s >= 0xffffffffffffff80
+}
+
+// draw returns a random non-reserved 64-bit interface identifier without
+// folding reserved hits onto ::1 (often used as a host bridge/gateway IP).
 func (r *Rotator) draw() uint64 {
 	var buf [8]byte
-	if _, err := r.randRead(buf[:]); err != nil {
-		binary.BigEndian.PutUint64(buf[:], mathrand.Uint64())
+	for attempt := 0; attempt < 4; attempt++ {
+		if _, err := r.randRead(buf[:]); err != nil {
+			break
+		}
+		if s := binary.BigEndian.Uint64(buf[:]); !isReservedIID(s) {
+			return s
+		}
 	}
-	s := binary.BigEndian.Uint64(buf[:])
-	if s == 0 {
-		s = 1
+	for {
+		if s := mathrand.Uint64(); !isReservedIID(s) {
+			return s
+		}
 	}
-	return s
 }
 
 // nextSrc returns an unused source address from the pool together with its IID
 // suffix. It blocks only while collisions occur, which requires a broken RNG.
 func (r *Rotator) nextSrc() (netip.Addr, uint64) {
 	suffix := r.draw()
-	for i := 0; !r.set.Reserve(suffix); i++ {
+	for i := 0; isReservedIID(suffix) || !r.set.Reserve(suffix); i++ {
 		if i >= 32 {
 			// Unreachable with a working RNG (collision odds ~1e-13 per
-			// draw). Probe forward so a degenerate RNG cannot hang a request;
-			// the reserved set is finite, so this terminates.
-			for suffix++; suffix == 0 || !r.set.Reserve(suffix); suffix++ {
+			// draw). Probe forward from a non-gateway offset so a degenerate
+			// RNG cannot hang a request or bias toward ::1.
+			if suffix < 2 {
+				suffix = 2
+			}
+			for ; isReservedIID(suffix) || !r.set.Reserve(suffix); suffix++ {
 			}
 			break
 		}
@@ -119,7 +142,7 @@ func (r *Rotator) Dial(ctx context.Context, network, addr string) (net.Conn, err
 		r.log.Debug("dial", "src", src2.String(), "target", addr, "attempt", 2)
 		return c2, nil
 	}
-	return nil, fmt.Errorf("dial %s from %s: %w", addr, src1, errors.Join(err1, err2))
+	return nil, fmt.Errorf("dial %s from %s (retry %s): %w", addr, src1, src2, errors.Join(err1, err2))
 }
 
 // ProbeBind verifies that a source address from the pool can be bound without
