@@ -1,37 +1,39 @@
 # he-ipv6-proxy example configuration.
-# Copy to config.toml and edit. Every key may be omitted; the documented
-# default applies.
+# Copy to config.toml and edit. Unknown keys are rejected so typos fail fast.
+# `network.ipv6_pool` is required, and `auth.user` / `auth.pass` are required
+# while `auth.enabled = true`.
 
 [server]
-listen = ":28888"                # listen address; default ":28888"
-read_header_timeout = "30s"      # time allowed to send request headers
+listen = ":28888"                # TCP listen address (e.g. "127.0.0.1:28888" or ":28888")
+read_header_timeout = "30s"      # max time allowed to read client request headers
+allow_cidrs = []                 # optional client source allowlist, e.g. ["127.0.0.0/8", "192.168.0.0/16"]
 
 [network]
-ipv6_pool = "2001:db8:abcd::/64" # REQUIRED; must be a masked IPv6 /64
+ipv6_pool = "2001:db8:abcd::/64" # REQUIRED; masked global unicast or ULA IPv6 /64
+block_private = true             # block loopback, link-local, ULA, NAT64, and in-pool SSRF targets
 dial_timeout = "10s"             # per upstream connect attempt
-idle_timeout = "60s"             # keep-alive idle timeout for client connections
-response_header_timeout = "30s"  # time allowed for upstream response headers
+idle_timeout = "60s"             # idle timeout for HTTP keep-alive and CONNECT tunnels
+response_header_timeout = "30s"  # max time to wait for upstream HTTP response headers
 
 [auth]
-enabled = true                   # false = open proxy; only on a trusted network
-user = "alice"
+enabled = true                   # false = open proxy; combine with listen/allow_cidrs on trusted LANs
+user = "alice"                   # override at runtime: HE_IPV6_PROXY_AUTH_USER (must not contain ':')
 pass = "s3cret"                  # override at runtime: HE_IPV6_PROXY_AUTH_PASS
 
 [dedup]
 ttl = "24h"                      # source-address reuse window (in-memory)
 sweep_interval = "5m"            # expired-entry sweep interval
+max_entries = 1000000            # max tracked suffixes across 64 shards before FIFO eviction
 
 [log]
-level = "info"                   # info|debug; debug also logs the rotated source per dial
-dir = "log"                      # log directory, relative to the working directory; "" = no file
-file = "he-ipv6-proxy.log"       # file name inside dir; "" = no file, stdout only
-                                 # every line also goes to stdout; SIGHUP reopens the file
-                                 # (logrotate: rename + HUP, no restart needed)
+level = "info"                   # info|debug; debug also logs each dialed rotated source
+dir = "log"                      # log directory relative to working directory; "" = stdout only
+file = "he-ipv6-proxy.log"       # bare file name inside dir; "" = stdout only
+                                 # SIGHUP (`systemctl reload he-ipv6-proxy`) reopens the log file
 
 [runtime]
-selfcheck = true                 # fail-fast prerequisite check on `run`
+selfcheck = true                 # fail-fast IPV6_FREEBIND + AnyIP local route check on `run`
 
 [doctor]
-test_target = ""                 # optional "[host]:port" IPv6 TCP target for a live dial;
-                                 # IPv6 needs brackets, e.g. "[2001:db8::1]:80".
-                                 # empty = skip, and the return path stays unverified
+test_target = ""                 # optional "[ipv6-literal]:port" TCP target for live return-path check,
+                                 # e.g. "[2606:4700:4700::1111]:443"; empty = skip live dial
