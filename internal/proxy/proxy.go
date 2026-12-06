@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
@@ -90,13 +91,9 @@ func New(cfg *config.Config, dialFn DialFunc, log *slog.Logger) *Proxy {
 	return &Proxy{
 		rp:    rp,
 		allow: cfg.AllowPrefixes(),
-		auth: authChecker{
-			enabled: cfg.Auth.Enabled,
-			user:    cfg.Auth.User,
-			pass:    cfg.Auth.Pass,
-		},
-		dial: dialFn,
-		log:  log,
+		auth:  newAuthChecker(cfg.Auth),
+		dial:  dialFn,
+		log:   log,
 	}
 }
 
@@ -113,16 +110,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.serveHTTP(&recorder{ResponseWriter: w, al: al}, r.WithContext(withAccessLog(r.Context(), al)))
 }
 
-// serveHTTP serves one absolute-form plain HTTP request.
+// serveHTTP serves one absolute-form plain HTTP request. Authentication runs
+// before URI-form validation so unauthenticated scanners probing "GET /" get
+// 407 instead of a proxy-identifying 400 message.
 func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if !p.requireAllowedClient(w, r) {
 		return
 	}
-	if r.URL.Scheme != "http" || r.URL.Host == "" {
-		http.Error(w, "bad request: expected an absolute http:// URI", http.StatusBadRequest)
+	if !p.requireAuth(w, r) {
 		return
 	}
-	if !p.requireAuth(w, r) {
+	if r.URL.Scheme != "http" || r.URL.Host == "" {
+		http.Error(w, "bad request: expected an absolute http:// URI", http.StatusBadRequest)
 		return
 	}
 	p.rp.ServeHTTP(w, r)
@@ -172,10 +171,20 @@ func (p *Proxy) requireAuth(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// authChecker validates the single shared Basic credential.
+// authChecker validates the single shared Basic credential in constant time
+// without leaking credential lengths.
 type authChecker struct {
-	enabled    bool
-	user, pass string
+	enabled  bool
+	userHash [sha256.Size]byte
+	passHash [sha256.Size]byte
+}
+
+func newAuthChecker(cfg config.AuthConfig) authChecker {
+	return authChecker{
+		enabled:  cfg.Enabled,
+		userHash: sha256.Sum256([]byte(cfg.User)),
+		passHash: sha256.Sum256([]byte(cfg.Pass)),
+	}
 }
 
 func (a authChecker) check(r *http.Request) bool {
@@ -186,15 +195,21 @@ func (a authChecker) check(r *http.Request) bool {
 	if !ok {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(user), []byte(a.user)) == 1 &&
-		subtle.ConstantTimeCompare([]byte(pass), []byte(a.pass)) == 1
+	uh := sha256.Sum256([]byte(user))
+	ph := sha256.Sum256([]byte(pass))
+	uOK := subtle.ConstantTimeCompare(uh[:], a.userHash[:])
+	pOK := subtle.ConstantTimeCompare(ph[:], a.passHash[:])
+	return (uOK & pOK) == 1
 }
 
-const basicScheme = "Basic "
+const (
+	basicScheme      = "Basic "
+	maxAuthHeaderLen = 1024
+)
 
-// parseBasicAuth decodes a Basic credentials header value.
+// parseBasicAuth decodes a bounded Basic credentials header value.
 func parseBasicAuth(h string) (user, pass string, ok bool) {
-	if len(h) < len(basicScheme) || !strings.EqualFold(h[:len(basicScheme)], basicScheme) {
+	if len(h) < len(basicScheme) || len(h) > maxAuthHeaderLen || !strings.EqualFold(h[:len(basicScheme)], basicScheme) {
 		return "", "", false
 	}
 	dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(basicScheme):]))

@@ -617,3 +617,26 @@ func TestBlockedTargetReturns403AndTimeoutReturns504(t *testing.T) {
 		t.Fatalf("timed-out HTTP target status = %d, want 504", trec.Code)
 	}
 }
+
+func TestUnauthenticatedRelativeURIRequiresAuthFirst(t *testing.T) {
+	var logs bytes.Buffer
+	p := newProxy(t, testConfig(), plainDial, &logs)
+
+	// Unauthenticated origin-form probe must receive 407 instead of leaking a
+	// forward-proxy 400 error string.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusProxyAuthRequired {
+		t.Fatalf("unauthenticated GET / status = %d, want 407", rec.Code)
+	}
+
+	// Oversized Proxy-Authorization header must be rejected cleanly with 407.
+	bigReq := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	bigReq.Header.Set("Proxy-Authorization", "Basic "+strings.Repeat("A", 2048))
+	bigRec := httptest.NewRecorder()
+	p.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusProxyAuthRequired {
+		t.Fatalf("oversized auth header status = %d, want 407", bigRec.Code)
+	}
+}
