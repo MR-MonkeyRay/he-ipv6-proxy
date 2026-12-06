@@ -39,6 +39,10 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 			"src", src, "sent", sent, "received", recv, "dur", time.Since(start).String())
 	}()
 
+	if !p.requireAllowedClient(w, r) {
+		status = http.StatusForbidden
+		return
+	}
 	if !p.requireAuth(w, r) {
 		status = http.StatusProxyAuthRequired
 		return

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/http/httputil"
+	"net/netip"
 	"strings"
 
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/config"
@@ -23,8 +24,9 @@ type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // Proxy is an http.Handler implementing an authenticated forward proxy.
 type Proxy struct {
-	rp   *httputil.ReverseProxy
-	auth authChecker
+	rp    *httputil.ReverseProxy
+	allow []netip.Prefix
+	auth  authChecker
 	// dial opens CONNECT tunnels. It is the same rotating dialer the plain-HTTP
 	// transport uses, so both paths draw one fresh pool address per connection.
 	dial DialFunc
@@ -73,7 +75,8 @@ func New(cfg *config.Config, dialFn DialFunc, log *slog.Logger) *Proxy {
 	}
 
 	return &Proxy{
-		rp: rp,
+		rp:    rp,
+		allow: cfg.AllowPrefixes(),
 		auth: authChecker{
 			enabled: cfg.Auth.Enabled,
 			user:    cfg.Auth.User,
@@ -99,6 +102,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // serveHTTP serves one absolute-form plain HTTP request.
 func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !p.requireAllowedClient(w, r) {
+		return
+	}
 	if r.URL.Scheme != "http" || r.URL.Host == "" {
 		http.Error(w, "bad request: expected an absolute http:// URI", http.StatusBadRequest)
 		return
@@ -107,6 +113,39 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.rp.ServeHTTP(w, r)
+}
+
+// requireAllowedClient enforces server.allow_cidrs when configured and writes
+// 403 Forbidden when the client IP is outside every allowed prefix.
+func (p *Proxy) requireAllowedClient(w http.ResponseWriter, r *http.Request) bool {
+	if len(p.allow) == 0 {
+		return true
+	}
+	ip, ok := parseRemoteIP(r.RemoteAddr)
+	if ok {
+		for _, pfx := range p.allow {
+			if pfx.Contains(ip) {
+				return true
+			}
+		}
+	}
+	http.Error(w, "Forbidden", http.StatusForbidden)
+	return false
+}
+
+func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		return ap.Addr().WithZone("").Unmap(), true
+	}
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		if a, err := netip.ParseAddr(host); err == nil {
+			return a.WithZone("").Unmap(), true
+		}
+	}
+	if a, err := netip.ParseAddr(remoteAddr); err == nil {
+		return a.WithZone("").Unmap(), true
+	}
+	return netip.Addr{}, false
 }
 
 // requireAuth answers 407 and reports false when the credentials are missing or

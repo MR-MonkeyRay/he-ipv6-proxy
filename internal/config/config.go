@@ -34,10 +34,11 @@ func (d *Duration) UnmarshalText(text []byte) error {
 // Std returns the value as a time.Duration.
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
-// ServerConfig holds the listener settings.
+// ServerConfig holds the listener and client access-control settings.
 type ServerConfig struct {
 	Listen            string   `toml:"listen"`
 	ReadHeaderTimeout Duration `toml:"read_header_timeout"`
+	AllowCIDRs        []string `toml:"allow_cidrs"`
 }
 
 // NetworkConfig holds the IPv6 egress pool and upstream timeouts.
@@ -156,6 +157,21 @@ func (c *Config) Pool() netip.Prefix {
 	return p
 }
 
+// AllowPrefixes returns the parsed client allowlist CIDRs. An empty slice means
+// any client source address is permitted.
+func (c *Config) AllowPrefixes() []netip.Prefix {
+	if len(c.Server.AllowCIDRs) == 0 {
+		return nil
+	}
+	out := make([]netip.Prefix, 0, len(c.Server.AllowCIDRs))
+	for _, raw := range c.Server.AllowCIDRs {
+		if p, err := netip.ParsePrefix(raw); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	return out
+}
+
 // Validate checks the configuration invariants and fills in zero-valued
 // durations from the defaults. Errors name the offending value.
 func (c *Config) Validate() error {
@@ -165,6 +181,18 @@ func (c *Config) Validate() error {
 	}
 	if err := validateListenAddr(c.Server.Listen); err != nil {
 		return fmt.Errorf("server.listen %q is invalid: %w", c.Server.Listen, err)
+	}
+	for _, raw := range c.Server.AllowCIDRs {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || !p.IsValid() {
+			return fmt.Errorf("server.allow_cidrs entry %q is not a valid CIDR prefix", raw)
+		}
+		if p.Addr().Is4In6() {
+			return fmt.Errorf("server.allow_cidrs entry %q must use plain IPv4 notation instead of IPv4-mapped IPv6", raw)
+		}
+		if p != p.Masked() {
+			return fmt.Errorf("server.allow_cidrs entry %q is not masked; use %q", raw, p.Masked())
+		}
 	}
 
 	if err := fillAndCheckDuration("server.read_header_timeout", &c.Server.ReadHeaderTimeout, defaults.Server.ReadHeaderTimeout, time.Millisecond); err != nil {

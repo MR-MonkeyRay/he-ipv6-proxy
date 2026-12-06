@@ -545,3 +545,39 @@ func TestUpstreamFailureIs502(t *testing.T) {
 		t.Errorf("502 not logged, got:\n%s", logs.String())
 	}
 }
+
+func TestAllowCIDRsRestrictsClients(t *testing.T) {
+	srv, _ := upstream(t)
+	cfg := testConfig()
+	cfg.Server.AllowCIDRs = []string{"10.10.0.0/16", "2001:db8:cafe::/48"}
+	var logs bytes.Buffer
+	p := newProxy(t, cfg, plainDial, &logs)
+
+	// Disallowed IPv4 client -> 403 before auth challenge.
+	req := httptest.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	req.RemoteAddr = "198.51.100.9:54321"
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disallowed HTTP client status = %d, want 403", rec.Code)
+	}
+
+	// Disallowed CONNECT client -> 403.
+	creq := httptest.NewRequest(http.MethodConnect, "example.com:443", nil)
+	creq.RemoteAddr = "198.51.100.9:54321"
+	crec := httptest.NewRecorder()
+	p.ServeHTTP(crec, creq)
+	if crec.Code != http.StatusForbidden {
+		t.Fatalf("disallowed CONNECT client status = %d, want 403", crec.Code)
+	}
+
+	// Allowed IPv4-mapped IPv6 RemoteAddr (dual-stack listener) -> 200 OK.
+	okReq := httptest.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	okReq.RemoteAddr = "[::ffff:10.10.1.5]:54321"
+	okReq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	okRec := httptest.NewRecorder()
+	p.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("allowed dual-stack client status = %d, want 200", okRec.Code)
+	}
+}

@@ -240,3 +240,23 @@ func TestValidateRejectsBadTestTarget(t *testing.T) {
 		t.Errorf("valid test target rejected: %v", err)
 	}
 }
+
+func TestValidateAllowCIDRs(t *testing.T) {
+	cfg := Default()
+	cfg.Network.IPv6Pool = "2001:db8::/64"
+	cfg.Auth = AuthConfig{Enabled: false}
+	cfg.Server.AllowCIDRs = []string{"127.0.0.0/8", "192.168.10.0/24", "fd00::/8"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid allow_cidrs rejected: %v", err)
+	}
+	if got := len(cfg.AllowPrefixes()); got != 3 {
+		t.Fatalf("AllowPrefixes len = %d, want 3", got)
+	}
+
+	for _, bad := range []string{"not-cidr", "192.168.1.5/24", "::ffff:192.168.1.0/120"} {
+		cfg.Server.AllowCIDRs = []string{bad}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate accepted invalid allow_cidrs entry %q", bad)
+		}
+	}
+}
