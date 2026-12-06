@@ -42,7 +42,8 @@ const (
 	exitConfig   = 2
 	exitSelfTest = 3
 
-	shutdownGrace = 30 * time.Second
+	shutdownGrace  = 30 * time.Second
+	maxHeaderBytes = 32 << 10
 )
 
 func main() {
@@ -139,8 +140,9 @@ func runServe(ctx context.Context, cfgPath string) int {
 	defer stopSweep()
 	go set.Run(sweepCtx, cfg.Dedup.SweepInterval.Std())
 
+	px := proxy.New(cfg, rot.Dial, log)
 	srv := &http.Server{
-		Handler: proxy.New(cfg, rot.Dial, log),
+		Handler: px,
 		// No upstream deadline: responses may be large and slow. Rotated
 		// sources are only used for outbound dials, so a stalled client
 		// cannot pin one.
@@ -148,6 +150,7 @@ func runServe(ctx context.Context, cfgPath string) int {
 		WriteTimeout:      0,
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Std(),
 		IdleTimeout:       cfg.Network.IdleTimeout.Std(),
+		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
 	}
 
@@ -169,8 +172,10 @@ func runServe(ctx context.Context, cfgPath string) int {
 	log.Info("shutting down", "grace", shutdownGrace.String())
 	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
-	if err := srv.Shutdown(shutCtx); err != nil {
-		log.Error("graceful shutdown failed, closing", "err", err)
+	srvErr := srv.Shutdown(shutCtx)
+	tunErr := px.Shutdown(shutCtx)
+	if srvErr != nil || tunErr != nil {
+		log.Error("graceful shutdown timed out, closing remaining connections", "srv_err", srvErr, "tunnel_err", tunErr)
 		_ = srv.Close()
 		return exitRuntime
 	}

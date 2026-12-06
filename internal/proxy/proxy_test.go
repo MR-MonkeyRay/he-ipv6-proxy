@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/config"
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/netx"
@@ -692,5 +693,80 @@ func TestHostRewritePrivacyStripAndRogueUpstreamStatus(t *testing.T) {
 	rw.WriteHeader(http.StatusOK)
 	if al.status != http.StatusOK {
 		t.Errorf("accessLog status after 103+200 = %d, want 200", al.status)
+	}
+}
+
+func TestConnectRejectsPortZeroAndHandlesIdleAndShutdown(t *testing.T) {
+	var logs bytes.Buffer
+	cfg := testConfig()
+	cfg.Network.IdleTimeout = config.Duration(60 * time.Millisecond)
+	p := newProxy(t, cfg, plainDial, &logs)
+	p.drainGrace = 40 * time.Millisecond
+
+	// Port 0 must be rejected with 400 before dialing.
+	req0 := httptest.NewRequest(http.MethodConnect, "example.com:0", nil)
+	req0.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	rec0 := httptest.NewRecorder()
+	p.ServeHTTP(rec0, req0)
+	if rec0.Code != http.StatusBadRequest {
+		t.Fatalf("CONNECT port 0 status = %d, want 400", rec0.Code)
+	}
+
+	// Stalled silent upstream + silent client must be reaped by the tunnel idle
+	// watchdog, and Shutdown must wait for tunnels cleanly.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = c.Write([]byte("welcome"))
+				// Hold open silently without sending FIN until peer closes.
+				_, _ = io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+
+	proxyAddr := serveOverTCP(t, p)
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	head := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n",
+		ln.Addr(), ln.Addr(), credentials("alice", "s3cret"))
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %v, err = %v", resp, err)
+	}
+	welcome := make([]byte, 7)
+	if _, err := io.ReadFull(br, welcome); err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+
+	// Half-close client side while upstream never sends FIN -> drainGrace fires
+	// and must still record received=7 in the access log!
+	_ = conn.(*net.TCPConn).CloseWrite()
+	all, _ := io.ReadAll(br)
+	_ = all
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := p.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Proxy.Shutdown: %v", err)
+	}
+	if !strings.Contains(logs.String(), "received=7") {
+		t.Errorf("drainGrace timeout lost received byte count:\n%s", logs.String())
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/config"
@@ -43,13 +44,20 @@ var strippedClientHeaders = []string{
 
 // Proxy is an http.Handler implementing an authenticated forward proxy.
 type Proxy struct {
-	rp    *httputil.ReverseProxy
-	allow []netip.Prefix
-	auth  authChecker
+	rp          *httputil.ReverseProxy
+	allow       []netip.Prefix
+	auth        authChecker
+	idleTimeout time.Duration
+	drainGrace  time.Duration
 	// dial opens CONNECT tunnels. It is the same rotating dialer the plain-HTTP
 	// transport uses, so both paths draw one fresh pool address per connection.
 	dial DialFunc
 	log  *slog.Logger
+
+	mu       sync.Mutex
+	closing  bool
+	tunnels  map[*tunnelPair]struct{}
+	tunnelWG sync.WaitGroup
 }
 
 // New assembles the handler. dialFn performs the upstream connection.
@@ -122,11 +130,42 @@ func New(cfg *config.Config, dialFn DialFunc, log *slog.Logger) *Proxy {
 	}
 
 	return &Proxy{
-		rp:    rp,
-		allow: cfg.AllowPrefixes(),
-		auth:  newAuthChecker(cfg.Auth),
-		dial:  dialFn,
-		log:   log,
+		rp:          rp,
+		allow:       cfg.AllowPrefixes(),
+		auth:        newAuthChecker(cfg.Auth),
+		idleTimeout: cfg.Network.IdleTimeout.Std(),
+		drainGrace:  defaultDrainGrace,
+		dial:        dialFn,
+		log:         log,
+		tunnels:     make(map[*tunnelPair]struct{}),
+	}
+}
+
+// Shutdown waits for active hijacked CONNECT tunnels to finish until ctx
+// expires, then closes any remaining tunnel sockets so their handlers flush
+// access logs cleanly before the process exits.
+func (p *Proxy) Shutdown(ctx context.Context) error {
+	p.mu.Lock()
+	p.closing = true
+	p.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		p.tunnelWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		p.mu.Lock()
+		for tp := range p.tunnels {
+			tp.closeBoth()
+		}
+		p.mu.Unlock()
+		<-done
+		return ctx.Err()
 	}
 }
 
