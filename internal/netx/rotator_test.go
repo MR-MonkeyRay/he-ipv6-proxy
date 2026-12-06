@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -88,13 +89,26 @@ func TestDrawFallsBackWhenRandFails(t *testing.T) {
 
 var errFake = &net.AddrError{Err: "fake", Addr: "x"}
 
+func TestProbeBindOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("IPV6_FREEBIND requires Linux")
+	}
+	r := New(testPrefix(t), dedup.New(time.Hour), time.Second, quietLogger())
+	if err := r.ProbeBind(); err != nil {
+		t.Fatalf("ProbeBind failed: %v", err)
+	}
+}
+
 // TestDialBindsNonLocalSource proves IPV6_FREEBIND is applied: without it the
 // kernel rejects the bind with "cannot assign requested address", and a
 // freebind-enabled socket instead proceeds to the connect (where this
 // unroutable documentation target times out or errors).
 func TestDialBindsNonLocalSource(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("IPV6_FREEBIND requires Linux")
+	}
 	r := New(testPrefix(t), dedup.New(time.Hour), time.Second, quietLogger())
-	_, err := r.Dial(context.Background(), "tcp", "[2001:db8:1234::1]:9")
+	_, err := r.Dial(context.Background(), "tcp", "[2001:db8:9999::1]:9")
 	if err == nil {
 		t.Fatal("expected the unreachable target to fail")
 	}
@@ -108,12 +122,13 @@ func TestDialBindsNonLocalSource(t *testing.T) {
 
 // TestDialRetriesWithFreshSource checks the Q8 retry contract: a failed dial
 // is retried exactly once and the retry uses a source other than the first.
-// The attempted sources are the only observable of a failed dial, so they are
-// read back out of the error.
 func TestDialRetriesWithFreshSource(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("IPV6_FREEBIND requires Linux")
+	}
 	p := testPrefix(t)
 	r := New(p, dedup.New(time.Hour), time.Second, quietLogger())
-	_, err := r.Dial(context.Background(), "tcp", "[2001:db8:1234::1]:9")
+	_, err := r.Dial(context.Background(), "tcp", "[2001:db8:9999::1]:9")
 	if err == nil {
 		t.Fatal("expected dial failure")
 	}
@@ -135,7 +150,7 @@ func TestDialHonoursContextCancellation(t *testing.T) {
 	r := New(testPrefix(t), dedup.New(time.Hour), time.Second, quietLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := r.Dial(ctx, "tcp", "[2001:db8:1234::1]:9"); err == nil {
+	if _, err := r.Dial(ctx, "tcp", "[2001:db8:9999::1]:9"); err == nil {
 		t.Fatal("expected error from a cancelled context")
 	}
 }

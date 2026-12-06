@@ -18,11 +18,6 @@ import (
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/dedup"
 )
 
-// ipv6Freebind is the Linux socket option IPV6_FREEBIND (include/uapi/linux/
-// in.h: 0x4e). Unlike IPV6_TRANSPARENT it requires no capability, so binding a
-// non-local source address works unprivileged.
-const ipv6Freebind = 0x4e
-
 // Rotator dials TCP connections with a fresh, never-recently-reused source
 // address from an IPv6 /64 pool.
 type Rotator struct {
@@ -84,17 +79,11 @@ func (r *Rotator) nextSrc() (netip.Addr, uint64) {
 	return netip.AddrFrom16(b), suffix
 }
 
-// setFreebind enables IPV6_FREEBIND on the freshly created socket. It runs
-// after socket() and before bind(), which is what makes a non-local source
-// address bindable without root.
+// setFreebind enables IPV6_FREEBIND (and IP_BIND_ADDRESS_NO_PORT) on the
+// freshly created socket. It runs after socket() and before bind(), which is
+// what makes a non-local source address bindable without root.
 func setFreebind(_ context.Context, _, _ string, c syscall.RawConn) error {
-	var serr error
-	if err := c.Control(func(fd uintptr) {
-		serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, ipv6Freebind, 1)
-	}); err != nil {
-		return err
-	}
-	return serr
+	return setFreebindSocketOpts(c)
 }
 
 // dialOne dials addr from the single source address src.
@@ -138,19 +127,8 @@ func (r *Rotator) Dial(ctx context.Context, network, addr string) (net.Conn, err
 // AF_INET6 socket, enables FREEBIND, binds a fresh in-pool address and closes
 // it again: no packets are sent.
 func (r *Rotator) ProbeBind() error {
-	fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("socket(AF_INET6): %w", err)
-	}
-	defer syscall.Close(fd)
-	if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, ipv6Freebind, 1); err != nil {
-		return fmt.Errorf("setsockopt(IPV6_FREEBIND): %w", err)
-	}
 	src, _ := r.nextSrc()
-	if err := syscall.Bind(fd, &syscall.SockaddrInet6{Addr: src.As16()}); err != nil {
-		return fmt.Errorf("bind %s: %w", src, err)
-	}
-	return nil
+	return probeBindAddr(src)
 }
 
 // ProbeDial dials target from a fresh in-pool source and closes it. Success
