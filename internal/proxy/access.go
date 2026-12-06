@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const maxLogFieldLen = 2048
+
 // accessLog carries the per-request fields of one log line. The handler fills
 // in the response status and size; the rotating dialer reports the source
 // address it bound through the client trace.
@@ -57,15 +59,19 @@ func accessLogFrom(ctx context.Context) *accessLog {
 	return a
 }
 
-// recorder records the status and body size of the response it wraps. It
+// recorder records the final status and body size of the response it wraps. It
 // passes the real writer through Unwrap so http.ResponseController can still
-// reach Flush and Hijack (protocol upgrades).
+// reach Flush and Hijack.
 type recorder struct {
 	http.ResponseWriter
 	al *accessLog
 }
 
 func (rec *recorder) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		rec.ResponseWriter.WriteHeader(code)
+		return
+	}
 	if rec.al.status == 0 {
 		rec.al.status = code
 	}
@@ -87,6 +93,13 @@ func (rec *recorder) Flush() {
 
 func (rec *recorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
 
+func truncateLogField(s string) string {
+	if len(s) <= maxLogFieldLen {
+		return s
+	}
+	return s[:maxLogFieldLen] + "...(truncated)"
+}
+
 // logRequest writes the one line every plain-HTTP request produces, whatever
 // the outcome: a request rejected with 407 or 400 never reaches the upstream
 // and would otherwise leave no trace.
@@ -94,8 +107,8 @@ func (p *Proxy) logRequest(r *http.Request, al *accessLog) {
 	p.log.Info("request",
 		"client", r.RemoteAddr,
 		"method", r.Method,
-		"target", r.URL.Host,
-		"path", r.URL.RequestURI(),
+		"target", truncateLogField(r.URL.Host),
+		"path", truncateLogField(r.URL.RequestURI()),
 		"status", al.status,
 		"bytes", al.bytes,
 		"src", al.source(),

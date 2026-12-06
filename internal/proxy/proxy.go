@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/config"
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/netx"
@@ -24,6 +26,20 @@ import (
 // DialFunc dials the upstream. run passes netx.Rotator.Dial; tests pass a plain
 // dialer so no IPv6 pool is needed.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// strippedClientHeaders lists non-standard client-IP and upgrade headers that
+// ReverseProxy does not automatically strip on its own.
+var strippedClientHeaders = []string{
+	"Upgrade",
+	"Via",
+	"X-Real-IP",
+	"X-Client-IP",
+	"True-Client-IP",
+	"CF-Connecting-IP",
+	"Fastly-Client-IP",
+	"X-Forwarded-Port",
+	"X-Forwarded-Scheme",
+}
 
 // Proxy is an http.Handler implementing an authenticated forward proxy.
 type Proxy struct {
@@ -48,6 +64,7 @@ func New(cfg *config.Config, dialFn DialFunc, log *slog.Logger) *Proxy {
 		// Explicit: setting DialContext disables HTTP/2 unless this is set.
 		ForceAttemptHTTP2:     false,
 		ResponseHeaderTimeout: cfg.Network.ResponseHeaderTimeout.Std(),
+		ExpectContinueTimeout: time.Second,
 	}
 
 	rp := &httputil.ReverseProxy{
@@ -55,9 +72,17 @@ func New(cfg *config.Config, dialFn DialFunc, log *slog.Logger) *Proxy {
 		// Rewrite, not Director: the Director path re-adds X-Forwarded-For.
 		// The Rewrite path strips Forwarded/X-Forwarded-* and adds nothing.
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			// RFC 9110 §4.2.4 & RFC 9112 §3.2.2: strip URI userinfo and force
+			// the outbound Host header to match the absolute-form authority so a
+			// mismatched client Host header cannot trigger domain fronting.
+			pr.Out.URL.User = nil
+			pr.Out.Host = pr.In.URL.Host
 			// ReverseProxy runs cleanQueryParams on the outbound query;
 			// restore the client's bytes exactly.
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			for _, h := range strippedClientHeaders {
+				pr.Out.Header.Del(h)
+			}
 			// Report the source address the rotating dialer bound to the
 			// request's log line. GotConn fires once per request: keep-alives
 			// are disabled, so the connection is always freshly dialed.
@@ -69,6 +94,14 @@ func New(cfg *config.Config, dialFn DialFunc, log *slog.Logger) *Proxy {
 				}}
 				pr.Out = pr.Out.WithContext(httptrace.WithClientTrace(pr.Out.Context(), trace))
 			}
+		},
+		ModifyResponse: func(res *http.Response) error {
+			// Prevent a malicious upstream from spoofing a 407 proxy challenge or
+			// hijacking a plain-HTTP connection via an unsolicited 101 upgrade.
+			if res.StatusCode == http.StatusProxyAuthRequired || res.StatusCode == http.StatusSwitchingProtocols {
+				return fmt.Errorf("disallowed upstream status %d", res.StatusCode)
+			}
+			return nil
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelError),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

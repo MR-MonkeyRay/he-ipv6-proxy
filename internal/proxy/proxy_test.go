@@ -640,3 +640,57 @@ func TestUnauthenticatedRelativeURIRequiresAuthFirst(t *testing.T) {
 		t.Fatalf("oversized auth header status = %d, want 407", bigRec.Code)
 	}
 }
+
+func TestHostRewritePrivacyStripAndRogueUpstreamStatus(t *testing.T) {
+	srv, cap := upstream(t)
+	var logs bytes.Buffer
+	p := newProxy(t, testConfig(), plainDial, &logs)
+
+	req := httptest.NewRequest(http.MethodGet, srv.URL+"/check", nil)
+	req.Host = "spoofed.attacker.example"
+	req.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	req.Header.Set("X-Real-IP", "10.0.0.9")
+	req.Header.Set("True-Client-IP", "10.0.0.9")
+	req.Header.Set("CF-Connecting-IP", "10.0.0.9")
+	req.Header.Set("Via", "1.1 downstream-proxy")
+	req.Header.Set("Upgrade", "websocket")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	got := cap.get()
+	if got.host != srv.Listener.Addr().String() {
+		t.Errorf("upstream Host = %q, want authority %q (RFC 9112 §3.2.2)", got.host, srv.Listener.Addr().String())
+	}
+	for _, h := range []string{"X-Real-IP", "True-Client-IP", "CF-Connecting-IP", "Via", "Upgrade"} {
+		if v := got.header.Get(h); v != "" {
+			t.Errorf("upstream saw unstripped header %s: %q", h, v)
+		}
+	}
+
+	// Rogue upstream 407 must be turned into 502 Bad Gateway.
+	rogue407 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="evil"`)
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	t.Cleanup(rogue407.Close)
+
+	rReq := httptest.NewRequest(http.MethodGet, rogue407.URL+"/", nil)
+	rReq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	rRec := httptest.NewRecorder()
+	p.ServeHTTP(rRec, rReq)
+	if rRec.Code != http.StatusBadGateway {
+		t.Fatalf("rogue upstream 407 status = %d, want 502", rRec.Code)
+	}
+
+	// Informational 103 Early Hints must not overwrite final 200 status in accessLog.
+	al := newAccessLog()
+	rw := &recorder{ResponseWriter: httptest.NewRecorder(), al: al}
+	rw.WriteHeader(http.StatusEarlyHints)
+	rw.WriteHeader(http.StatusOK)
+	if al.status != http.StatusOK {
+		t.Errorf("accessLog status after 103+200 = %d, want 200", al.status)
+	}
+}
