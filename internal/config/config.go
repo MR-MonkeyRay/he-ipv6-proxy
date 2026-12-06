@@ -41,9 +41,10 @@ type ServerConfig struct {
 	AllowCIDRs        []string `toml:"allow_cidrs"`
 }
 
-// NetworkConfig holds the IPv6 egress pool and upstream timeouts.
+// NetworkConfig holds the IPv6 egress pool, target filtering, and upstream timeouts.
 type NetworkConfig struct {
 	IPv6Pool              string   `toml:"ipv6_pool"`
+	BlockPrivate          bool     `toml:"block_private"`
 	DialTimeout           Duration `toml:"dial_timeout"`
 	IdleTimeout           Duration `toml:"idle_timeout"`
 	ResponseHeaderTimeout Duration `toml:"response_header_timeout"`
@@ -111,6 +112,7 @@ func Default() *Config {
 			ReadHeaderTimeout: Duration(30 * time.Second),
 		},
 		Network: NetworkConfig{
+			BlockPrivate:          true,
 			DialTimeout:           Duration(10 * time.Second),
 			IdleTimeout:           Duration(60 * time.Second),
 			ResponseHeaderTimeout: Duration(30 * time.Second),

@@ -220,3 +220,37 @@ func TestDialHonoursContextCancellation(t *testing.T) {
 		t.Fatal("expected error from a cancelled context")
 	}
 }
+
+func TestDialBlocksPrivateAndSelfPoolTargetsWithoutConsumingPool(t *testing.T) {
+	set := dedup.New(time.Hour)
+	r := New(testPrefix(t), set, time.Second, quietLogger())
+
+	for _, blocked := range []string{
+		"[::1]:80",
+		"[::]:80",
+		"[fe80::1]:80",
+		"[fd00:ec2::254]:80",
+		"[64:ff9b::7f00:1]:80",
+		"[64:ff9b:1::a9fe:a9fe]:80",
+		"[2001:db8:1234::1]:80", // self-pool AnyIP loopback prevention
+		"127.0.0.1:80",
+	} {
+		_, err := r.Dial(context.Background(), "tcp", blocked)
+		if err == nil {
+			t.Fatalf("Dial(%q) succeeded, want ErrBlockedTarget", blocked)
+		}
+		if !strings.Contains(err.Error(), ErrBlockedTarget.Error()) {
+			t.Errorf("Dial(%q) err = %v, want %v", blocked, err, ErrBlockedTarget)
+		}
+	}
+	if got := set.Len(); got != 0 {
+		t.Errorf("blocked literal targets consumed %d dedup entries, want 0", got)
+	}
+
+	// hostname resolving to loopback ("ip6-localhost" / "localhost") or invalid
+	// DNS name must not burn a retry slot either.
+	_, _ = r.Dial(context.Background(), "tcp", "nonexistent.invalid:80")
+	if got := set.Len(); got > 1 {
+		t.Errorf("deterministic DNS error consumed %d dedup entries, want <= 1 (no retry)", got)
+	}
+}

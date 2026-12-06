@@ -115,6 +115,7 @@ func runServe(ctx context.Context, cfgPath string) int {
 
 	set := dedup.NewBounded(cfg.Dedup.TTL.Std(), cfg.Dedup.MaxEntries)
 	rot := netx.New(cfg.Pool(), set, cfg.Network.DialTimeout.Std(), log)
+	rot.SetBlockPrivate(cfg.Network.BlockPrivate)
 
 	if cfg.Runtime.SelfCheck {
 		ps := sysenv.Check(ctx, cfg, rot)
@@ -184,6 +185,7 @@ func runDoctor(ctx context.Context, cfgPath string) int {
 	log := logx.Console(cfg.Log.Level)
 	set := dedup.NewBounded(cfg.Dedup.TTL.Std(), cfg.Dedup.MaxEntries)
 	rot := netx.New(cfg.Pool(), set, cfg.Network.DialTimeout.Std(), log)
+	rot.SetBlockPrivate(cfg.Network.BlockPrivate)
 
 	ps := sysenv.Doctor(ctx, cfg, rot)
 	for _, p := range ps {

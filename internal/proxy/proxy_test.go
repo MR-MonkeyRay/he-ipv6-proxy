@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/config"
+	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/netx"
 )
 
 func testConfig() *config.Config {
@@ -579,5 +580,40 @@ func TestAllowCIDRsRestrictsClients(t *testing.T) {
 	p.ServeHTTP(okRec, okReq)
 	if okRec.Code != http.StatusOK {
 		t.Fatalf("allowed dual-stack client status = %d, want 200", okRec.Code)
+	}
+}
+
+func TestBlockedTargetReturns403AndTimeoutReturns504(t *testing.T) {
+	var logs bytes.Buffer
+	blockDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.Contains(addr, "blocked") {
+			return nil, fmt.Errorf("%w: ::1", netx.ErrBlockedTarget)
+		}
+		return nil, context.DeadlineExceeded
+	}
+	p := newProxy(t, testConfig(), blockDial, &logs)
+
+	req := httptest.NewRequest(http.MethodGet, "http://blocked.example.com/", nil)
+	req.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("blocked HTTP target status = %d, want 403", rec.Code)
+	}
+
+	creq := httptest.NewRequest(http.MethodConnect, "blocked.example.com:443", nil)
+	creq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	crec := httptest.NewRecorder()
+	p.ServeHTTP(crec, creq)
+	if crec.Code != http.StatusForbidden {
+		t.Fatalf("blocked CONNECT target status = %d, want 403", crec.Code)
+	}
+
+	treq := httptest.NewRequest(http.MethodGet, "http://slow.example.com/", nil)
+	treq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	trec := httptest.NewRecorder()
+	p.ServeHTTP(trec, treq)
+	if trec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("timed-out HTTP target status = %d, want 504", trec.Code)
 	}
 }

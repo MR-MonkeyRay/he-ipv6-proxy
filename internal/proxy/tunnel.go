@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/netx"
 )
 
 // drainGrace bounds how long the handler stays alive for the second copy
@@ -56,12 +59,23 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	target = t
 
 	// Dial before hijacking: while the ResponseWriter is still usable, a failed
-	// dial reaches the client as a clean 502 instead of a truncated tunnel.
+	// dial reaches the client as a clean status code instead of a truncated tunnel.
 	up, err := p.dial(r.Context(), "tcp", target)
 	if err != nil {
-		status = http.StatusBadGateway
-		p.log.Error("upstream failure", "target", target, "err", err)
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		switch {
+		case errors.Is(err, netx.ErrBlockedTarget):
+			status = http.StatusForbidden
+			p.log.Warn("blocked target", "target", target, "err", err)
+			http.Error(w, "Forbidden", http.StatusForbidden)
+		case errors.Is(err, context.DeadlineExceeded):
+			status = http.StatusGatewayTimeout
+			p.log.Error("upstream timeout", "target", target, "err", err)
+			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
+		default:
+			status = http.StatusBadGateway
+			p.log.Error("upstream failure", "target", target, "err", err)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		}
 		return
 	}
 	defer up.Close()

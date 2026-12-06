@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/config"
+	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/netx"
 )
 
 // DialFunc dials the upstream. run passes netx.Rotator.Dial; tests pass a plain
@@ -69,8 +71,19 @@ func New(cfg *config.Config, dialFn DialFunc, log *slog.Logger) *Proxy {
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelError),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Error("upstream failure", "host", r.URL.Host, "err", err)
-			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			switch {
+			case errors.Is(err, netx.ErrBlockedTarget):
+				log.Warn("blocked target", "host", r.URL.Host, "err", err)
+				http.Error(w, "Forbidden", http.StatusForbidden)
+			case errors.Is(err, context.Canceled):
+				log.Debug("client canceled request", "host", r.URL.Host)
+			case errors.Is(err, context.DeadlineExceeded):
+				log.Error("upstream timeout", "host", r.URL.Host, "err", err)
+				http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
+			default:
+				log.Error("upstream failure", "host", r.URL.Host, "err", err)
+				http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			}
 		},
 	}
 
