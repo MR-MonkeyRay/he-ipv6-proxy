@@ -127,34 +127,37 @@ func runServe(ctx context.Context, cfgPath string, stderr io.Writer) int {
 	log := sink.Logger()
 	if path := sink.Path(); path != "" {
 		log.Info("logging to file", "file", path)
-		// logrotate moves the file and sends SIGHUP; without a log file the
-		// default HUP behaviour (terminate) is left alone.
-		hup := make(chan os.Signal, 1)
-		hupDone := make(chan struct{})
-		var hupWG sync.WaitGroup
-		signal.Notify(hup, syscall.SIGHUP)
-		hupWG.Add(1)
-		go func() {
-			defer hupWG.Done()
-			for {
-				select {
-				case <-hupDone:
-					return
-				case <-hup:
-					if err := sink.Reopen(); err != nil {
-						log.Error("log reopen failed, keeping the current file", "err", err)
-						continue
-					}
+	}
+
+	// Always handle SIGHUP so `systemctl reload` is safe even when file logging
+	// is disabled (sink.Reopen is a no-op without a log file).
+	hup := make(chan os.Signal, 1)
+	hupDone := make(chan struct{})
+	var hupWG sync.WaitGroup
+	signal.Notify(hup, syscall.SIGHUP)
+	hupWG.Add(1)
+	go func() {
+		defer hupWG.Done()
+		for {
+			select {
+			case <-hupDone:
+				return
+			case <-hup:
+				if err := sink.Reopen(); err != nil {
+					log.Error("log reopen failed, keeping the current file", "err", err)
+					continue
+				}
+				if path := sink.Path(); path != "" {
 					log.Info("log file reopened", "file", path)
 				}
 			}
-		}()
-		defer func() {
-			signal.Stop(hup)
-			close(hupDone)
-			hupWG.Wait()
-		}()
-	}
+		}
+	}()
+	defer func() {
+		signal.Stop(hup)
+		close(hupDone)
+		hupWG.Wait()
+	}()
 
 	set := dedup.NewBounded(cfg.Dedup.TTL.Std(), cfg.Dedup.MaxEntries)
 	rot := netx.New(cfg.Pool(), set, cfg.Network.DialTimeout.Std(), log)

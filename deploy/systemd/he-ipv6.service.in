@@ -1,3 +1,9 @@
+# Template unit for a Hurricane Electric (tunnelbroker.net) 6in4 SIT tunnel.
+# Replace placeholders before installing to /etc/systemd/system/he-ipv6.service:
+#   __HE_SERVER_IPV4__ : HE "Server IPv4 Address"
+#   __HE_CLIENT_IPV4__ : Local IPv4 endpoint (use private NIC IP if behind NAT/VPC)
+#   __HE_CLIENT_IPV6__ : HE "Client IPv6 Address" (e.g. 2001:470:xx:xx::2/64)
+#   __HE_ROUTED_POOL__ : Routed /64 pool (e.g. 2001:470:yy:yy::/64)
 [Unit]
 Description=HE 6in4 tunnel for he-ipv6-proxy IPv6 egress
 Documentation=https://tunnelbroker.net/
@@ -8,12 +14,15 @@ Before=he-ipv6-proxy-envsetup.service he-ipv6-proxy.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=30s
 ExecStartPre=-/usr/sbin/ip tunnel del he-ipv6
 ExecStart=/usr/sbin/modprobe sit
 ExecStart=/usr/sbin/ip tunnel add he-ipv6 mode sit remote __HE_SERVER_IPV4__ local __HE_CLIENT_IPV4__ ttl 255
 ExecStart=/usr/sbin/ip link set he-ipv6 up mtu 1480
 ExecStart=/usr/sbin/ip -6 addr add __HE_CLIENT_IPV6__ dev he-ipv6 nodad
-ExecStart=/usr/sbin/ip -6 route replace default dev he-ipv6
+# Source-constrained default route keeps existing native host IPv6 traffic intact
+# while steering rotated pool egress through the HE tunnel (BCP 38 compliant).
+ExecStart=/usr/sbin/ip -6 route replace default from __HE_ROUTED_POOL__ dev he-ipv6 metric 100
 ExecStop=-/usr/sbin/ip tunnel del he-ipv6
 
 [Install]

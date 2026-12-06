@@ -1,14 +1,17 @@
 [Unit]
 Description=he-ipv6-proxy IPv6 source-rotating forward proxy
 Documentation=https://github.com/MR-MonkeyRay/he-ipv6-proxy
-After=network-online.target he-ipv6-proxy-envsetup.service
+After=network-online.target he-ipv6.service he-ipv6-proxy-envsetup.service
 Wants=network-online.target
 Requires=he-ipv6-proxy-envsetup.service
 
 [Service]
+Type=exec
 ExecStart=/usr/local/bin/he-ipv6-proxy run -c /etc/he-ipv6-proxy.toml
+ExecReload=/bin/kill -HUP $MAINPID
 EnvironmentFile=-/etc/he-ipv6-proxy.env
 User=he-ipv6-proxy
+Group=he-ipv6-proxy
 WorkingDirectory=/var/lib/he-ipv6-proxy
 ReadWritePaths=/var/lib/he-ipv6-proxy/log
 NoNewPrivileges=yes
