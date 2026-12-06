@@ -7,8 +7,12 @@
 *.md text eol=lf
 *.sh text eol=lf
 *.service text eol=lf
+*.service.in text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+Makefile text eol=lf
+VERSION text eol=lf
+LICENSE text eol=lf
 
 *.png binary
 *.jpg binary
