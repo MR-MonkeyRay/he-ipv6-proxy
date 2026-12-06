@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -101,16 +102,29 @@ func runServe(ctx context.Context, cfgPath string) int {
 		// logrotate moves the file and sends SIGHUP; without a log file the
 		// default HUP behaviour (terminate) is left alone.
 		hup := make(chan os.Signal, 1)
+		hupDone := make(chan struct{})
+		var hupWG sync.WaitGroup
 		signal.Notify(hup, syscall.SIGHUP)
-		defer signal.Stop(hup)
+		hupWG.Add(1)
 		go func() {
-			for range hup {
-				if err := sink.Reopen(); err != nil {
-					log.Error("log reopen failed, keeping the current file", "err", err)
-					continue
+			defer hupWG.Done()
+			for {
+				select {
+				case <-hupDone:
+					return
+				case <-hup:
+					if err := sink.Reopen(); err != nil {
+						log.Error("log reopen failed, keeping the current file", "err", err)
+						continue
+					}
+					log.Info("log file reopened", "file", path)
 				}
-				log.Info("log file reopened", "file", path)
 			}
+		}()
+		defer func() {
+			signal.Stop(hup)
+			close(hupDone)
+			hupWG.Wait()
 		}()
 	}
 
