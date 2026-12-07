@@ -51,12 +51,55 @@ func TestLoadValid(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	badTOML := validTOML + "\n[server]\nlisten_address = \"127.0.0.1:28888\"\n"
+	_, err := Load(writeTemp(t, badTOML))
+	if err == nil {
+		t.Fatal("Load accepted unknown key server.listen_address")
+	}
+	if !strings.Contains(err.Error(), "server.listen_address") {
+		t.Errorf("error %q should name server.listen_address", err)
+	}
+}
+
+func TestLoadRejectsNonPositiveDuration(t *testing.T) {
+	for _, raw := range []string{"0s", "-5s"} {
+		body := validTOML + "\n[dedup]\nsweep_interval = \"" + raw + "\"\n"
+		if _, err := Load(writeTemp(t, body)); err == nil {
+			t.Errorf("Load accepted sweep_interval = %q", raw)
+		}
+	}
+
+	cfg := Default()
+	cfg.Network.IPv6Pool = "2001:db8::/64"
+	cfg.Auth = AuthConfig{Enabled: true, User: "u", Pass: "p"}
+	cfg.Dedup.SweepInterval = Duration(-time.Second)
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted negative dedup.sweep_interval")
+	}
+}
+
+func TestValidateRejectsBadListenAddress(t *testing.T) {
+	for _, bad := range []string{"missing-port", ":99999", ":abc", "bad host:8080"} {
+		cfg := Default()
+		cfg.Server.Listen = bad
+		cfg.Network.IPv6Pool = "2001:db8::/64"
+		cfg.Auth = AuthConfig{Enabled: true, User: "u", Pass: "p"}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate accepted invalid server.listen %q", bad)
+		}
+	}
+}
+
 func TestValidateRejectsBadPools(t *testing.T) {
 	for _, tc := range []struct{ name, pool, wantSub string }{
 		{"ipv4", "10.0.0.0/8", "is not an IPv6 prefix"},
 		{"not a cidr", "2001:db8::", "not a valid CIDR prefix"},
 		{"wrong bits", "2001:db8:abcd::/48", "must be a /64 prefix, got /48"},
 		{"not masked", "2001:db8:abcd::1/64", "is not masked"},
+		{"link-local", "fe80::/64", "global unicast"},
+		{"multicast", "ff00::/64", "global unicast"},
+		{"unspecified", "::/64", "global unicast"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Default()
@@ -76,7 +119,7 @@ func TestValidateRejectsBadPools(t *testing.T) {
 	}
 }
 
-func TestValidateAuthRequiresCredentials(t *testing.T) {
+func TestValidateAuthRequiresCredentialsAndValidFormat(t *testing.T) {
 	cfg := Default()
 	cfg.Network.IPv6Pool = "2001:db8::/64"
 	cfg.Auth = AuthConfig{Enabled: true, User: "alice"}
@@ -86,6 +129,16 @@ func TestValidateAuthRequiresCredentials(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "auth.pass") {
 		t.Errorf("error %q should name auth.pass", err)
+	}
+
+	cfg.Auth = AuthConfig{Enabled: true, User: "ops:alice", Pass: "s3cret"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must not contain ':'") {
+		t.Errorf("Validate accepted colon in auth.user, got %v", err)
+	}
+
+	cfg.Auth = AuthConfig{Enabled: true, User: "alice\n", Pass: "s3cret"}
+	if err := cfg.Validate(); err == nil {
+		t.Error("Validate accepted control character in auth.user")
 	}
 
 	cfg.Auth = AuthConfig{Enabled: false}
@@ -170,15 +223,54 @@ func TestValidateRejectsBadLogLevel(t *testing.T) {
 }
 
 func TestValidateRejectsBadTestTarget(t *testing.T) {
+	for _, bad := range []string{"not-a-hostport", "1.1.1.1:443", "[::ffff:1.1.1.1]:443", "[2001:db8::1]:0", "example.com:443"} {
+		cfg := Default()
+		cfg.Network.IPv6Pool = "2001:db8::/64"
+		cfg.Auth = AuthConfig{Enabled: true, User: "u", Pass: "p"}
+		cfg.Doctor.TestTarget = bad
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate accepted invalid doctor.test_target %q", bad)
+		}
+	}
 	cfg := Default()
 	cfg.Network.IPv6Pool = "2001:db8::/64"
 	cfg.Auth = AuthConfig{Enabled: true, User: "u", Pass: "p"}
-	cfg.Doctor.TestTarget = "not-a-hostport"
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("Validate = nil, want error for bad doctor.test_target")
-	}
 	cfg.Doctor.TestTarget = "[2001:db8::1]:80"
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("valid test target rejected: %v", err)
+	}
+}
+
+func TestValidateAllowCIDRs(t *testing.T) {
+	cfg := Default()
+	cfg.Network.IPv6Pool = "2001:db8::/64"
+	cfg.Auth = AuthConfig{Enabled: false}
+	cfg.Server.AllowCIDRs = []string{"127.0.0.0/8", "192.168.10.0/24", "fd00::/8"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid allow_cidrs rejected: %v", err)
+	}
+	if got := len(cfg.AllowPrefixes()); got != 3 {
+		t.Fatalf("AllowPrefixes len = %d, want 3", got)
+	}
+
+	for _, bad := range []string{"not-cidr", "192.168.1.5/24", "::ffff:192.168.1.0/120"} {
+		cfg.Server.AllowCIDRs = []string{bad}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate accepted invalid allow_cidrs entry %q", bad)
+		}
+	}
+}
+
+func TestValidateDedupMaxEntries(t *testing.T) {
+	cfg := Default()
+	cfg.Network.IPv6Pool = "2001:db8::/64"
+	cfg.Auth = AuthConfig{Enabled: false}
+	cfg.Dedup.MaxEntries = 32
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted dedup.max_entries < 64")
+	}
+	cfg.Dedup.MaxEntries = 10000
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid dedup.max_entries rejected: %v", err)
 	}
 }

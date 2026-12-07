@@ -15,8 +15,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/config"
+	"github.com/MR-MonkeyRay/he-ipv6-proxy/internal/netx"
 )
 
 func testConfig() *config.Config {
@@ -543,5 +545,228 @@ func TestUpstreamFailureIs502(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "upstream failure") {
 		t.Errorf("502 not logged, got:\n%s", logs.String())
+	}
+}
+
+func TestAllowCIDRsRestrictsClients(t *testing.T) {
+	srv, _ := upstream(t)
+	cfg := testConfig()
+	cfg.Server.AllowCIDRs = []string{"10.10.0.0/16", "2001:db8:cafe::/48"}
+	var logs bytes.Buffer
+	p := newProxy(t, cfg, plainDial, &logs)
+
+	// Disallowed IPv4 client -> 403 before auth challenge.
+	req := httptest.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	req.RemoteAddr = "198.51.100.9:54321"
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disallowed HTTP client status = %d, want 403", rec.Code)
+	}
+
+	// Disallowed CONNECT client -> 403.
+	creq := httptest.NewRequest(http.MethodConnect, "example.com:443", nil)
+	creq.RemoteAddr = "198.51.100.9:54321"
+	crec := httptest.NewRecorder()
+	p.ServeHTTP(crec, creq)
+	if crec.Code != http.StatusForbidden {
+		t.Fatalf("disallowed CONNECT client status = %d, want 403", crec.Code)
+	}
+
+	// Allowed IPv4-mapped IPv6 RemoteAddr (dual-stack listener) -> 200 OK.
+	okReq := httptest.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	okReq.RemoteAddr = "[::ffff:10.10.1.5]:54321"
+	okReq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	okRec := httptest.NewRecorder()
+	p.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("allowed dual-stack client status = %d, want 200", okRec.Code)
+	}
+}
+
+func TestBlockedTargetReturns403AndTimeoutReturns504(t *testing.T) {
+	var logs bytes.Buffer
+	blockDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.Contains(addr, "blocked") {
+			return nil, fmt.Errorf("%w: ::1", netx.ErrBlockedTarget)
+		}
+		return nil, context.DeadlineExceeded
+	}
+	p := newProxy(t, testConfig(), blockDial, &logs)
+
+	req := httptest.NewRequest(http.MethodGet, "http://blocked.example.com/", nil)
+	req.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("blocked HTTP target status = %d, want 403", rec.Code)
+	}
+
+	creq := httptest.NewRequest(http.MethodConnect, "blocked.example.com:443", nil)
+	creq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	crec := httptest.NewRecorder()
+	p.ServeHTTP(crec, creq)
+	if crec.Code != http.StatusForbidden {
+		t.Fatalf("blocked CONNECT target status = %d, want 403", crec.Code)
+	}
+
+	treq := httptest.NewRequest(http.MethodGet, "http://slow.example.com/", nil)
+	treq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	trec := httptest.NewRecorder()
+	p.ServeHTTP(trec, treq)
+	if trec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("timed-out HTTP target status = %d, want 504", trec.Code)
+	}
+}
+
+func TestUnauthenticatedRelativeURIRequiresAuthFirst(t *testing.T) {
+	var logs bytes.Buffer
+	p := newProxy(t, testConfig(), plainDial, &logs)
+
+	// Unauthenticated origin-form probe must receive 407 instead of leaking a
+	// forward-proxy 400 error string.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusProxyAuthRequired {
+		t.Fatalf("unauthenticated GET / status = %d, want 407", rec.Code)
+	}
+
+	// Oversized Proxy-Authorization header must be rejected cleanly with 407.
+	bigReq := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	bigReq.Header.Set("Proxy-Authorization", "Basic "+strings.Repeat("A", 2048))
+	bigRec := httptest.NewRecorder()
+	p.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusProxyAuthRequired {
+		t.Fatalf("oversized auth header status = %d, want 407", bigRec.Code)
+	}
+}
+
+func TestHostRewritePrivacyStripAndRogueUpstreamStatus(t *testing.T) {
+	srv, cap := upstream(t)
+	var logs bytes.Buffer
+	p := newProxy(t, testConfig(), plainDial, &logs)
+
+	req := httptest.NewRequest(http.MethodGet, srv.URL+"/check", nil)
+	req.Host = "spoofed.attacker.example"
+	req.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	req.Header.Set("X-Real-IP", "10.0.0.9")
+	req.Header.Set("True-Client-IP", "10.0.0.9")
+	req.Header.Set("CF-Connecting-IP", "10.0.0.9")
+	req.Header.Set("Via", "1.1 downstream-proxy")
+	req.Header.Set("Upgrade", "websocket")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	got := cap.get()
+	if got.host != srv.Listener.Addr().String() {
+		t.Errorf("upstream Host = %q, want authority %q (RFC 9112 §3.2.2)", got.host, srv.Listener.Addr().String())
+	}
+	for _, h := range []string{"X-Real-IP", "True-Client-IP", "CF-Connecting-IP", "Via", "Upgrade"} {
+		if v := got.header.Get(h); v != "" {
+			t.Errorf("upstream saw unstripped header %s: %q", h, v)
+		}
+	}
+
+	// Rogue upstream 407 must be turned into 502 Bad Gateway.
+	rogue407 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="evil"`)
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	t.Cleanup(rogue407.Close)
+
+	rReq := httptest.NewRequest(http.MethodGet, rogue407.URL+"/", nil)
+	rReq.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	rRec := httptest.NewRecorder()
+	p.ServeHTTP(rRec, rReq)
+	if rRec.Code != http.StatusBadGateway {
+		t.Fatalf("rogue upstream 407 status = %d, want 502", rRec.Code)
+	}
+
+	// Informational 103 Early Hints must not overwrite final 200 status in accessLog.
+	al := newAccessLog()
+	rw := &recorder{ResponseWriter: httptest.NewRecorder(), al: al}
+	rw.WriteHeader(http.StatusEarlyHints)
+	rw.WriteHeader(http.StatusOK)
+	if al.status != http.StatusOK {
+		t.Errorf("accessLog status after 103+200 = %d, want 200", al.status)
+	}
+}
+
+func TestConnectRejectsPortZeroAndHandlesIdleAndShutdown(t *testing.T) {
+	var logs bytes.Buffer
+	cfg := testConfig()
+	cfg.Network.IdleTimeout = config.Duration(60 * time.Millisecond)
+	p := newProxy(t, cfg, plainDial, &logs)
+	p.drainGrace = 40 * time.Millisecond
+
+	// Port 0 must be rejected with 400 before dialing.
+	req0 := httptest.NewRequest(http.MethodConnect, "example.com:0", nil)
+	req0.Header.Set("Proxy-Authorization", credentials("alice", "s3cret"))
+	rec0 := httptest.NewRecorder()
+	p.ServeHTTP(rec0, req0)
+	if rec0.Code != http.StatusBadRequest {
+		t.Fatalf("CONNECT port 0 status = %d, want 400", rec0.Code)
+	}
+
+	// Stalled silent upstream + silent client must be reaped by the tunnel idle
+	// watchdog, and Shutdown must wait for tunnels cleanly.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = c.Write([]byte("welcome"))
+				// Hold open silently without sending FIN until peer closes.
+				_, _ = io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+
+	proxyAddr := serveOverTCP(t, p)
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	head := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n",
+		ln.Addr(), ln.Addr(), credentials("alice", "s3cret"))
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %v, err = %v", resp, err)
+	}
+	welcome := make([]byte, 7)
+	if _, err := io.ReadFull(br, welcome); err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+
+	// Half-close client side while upstream never sends FIN -> drainGrace fires
+	// and must still record received=7 in the access log!
+	_ = conn.(*net.TCPConn).CloseWrite()
+	all, _ := io.ReadAll(br)
+	_ = all
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := p.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Proxy.Shutdown: %v", err)
+	}
+	if !strings.Contains(logs.String(), "received=7") {
+		t.Errorf("drainGrace timeout lost received byte count:\n%s", logs.String())
 	}
 }

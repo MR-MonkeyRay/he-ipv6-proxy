@@ -2,13 +2,15 @@
 /bin/
 /dist/
 /he-ipv6-proxy
+/he-ipv6-proxy-*
 *.test
 *.out
 coverage.*
 
-# Local runtime configuration and artifacts
+# Local runtime configuration and logs
 /config.toml
 /config.*.local.toml
+/log/
 *.log
 /temp/
 
@@ -16,3 +18,5 @@ coverage.*
 .DS_Store
 .idea/
 .vscode/
+*.swp
+*~

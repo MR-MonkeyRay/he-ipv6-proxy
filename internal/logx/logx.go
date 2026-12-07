@@ -24,7 +24,7 @@ type Sink struct {
 }
 
 // Open returns the logger for cfg plus the destinations behind it. The log
-// directory is created when missing.
+// directory is created with restricted permissions when missing.
 func Open(cfg config.LogConfig) (*Sink, error) {
 	handlers := []slog.Handler{console(cfg.Level)}
 	s := &Sink{}
@@ -49,7 +49,7 @@ func Console(lvl string) *slog.Logger {
 // Logger returns the process logger.
 func (s *Sink) Logger() *slog.Logger { return s.log }
 
-// Path returns the log file path, or "" when file logging is disabled.
+// Path returns the configured log file path, or "" when file logging is disabled.
 func (s *Sink) Path() string {
 	if s.file == nil {
 		return ""
@@ -86,28 +86,34 @@ func console(lvl string) slog.Handler {
 }
 
 // fileSink is an append-only log file whose descriptor can be swapped under
-// the writers, which is what makes reopen possible without losing lines.
+// the writers, making reopen possible without losing lines or leaking descriptors.
 type fileSink struct {
-	mu   sync.Mutex
-	path string
-	f    *os.File
+	mu      sync.Mutex
+	path    string
+	absPath string
+	f       *os.File
+	closed  bool
 }
 
 func openFile(path string) (*fileSink, error) {
-	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve log path %s: %w", path, err)
+	}
+	if dir := filepath.Dir(absPath); dir != "" {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("create log directory %s: %w", dir, err)
 		}
 	}
-	f, err := openAppend(path)
+	f, err := openAppend(absPath)
 	if err != nil {
 		return nil, err
 	}
-	return &fileSink{path: path, f: f}, nil
+	return &fileSink{path: path, absPath: absPath, f: f}, nil
 }
 
 func openAppend(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
 		return nil, fmt.Errorf("open log file: %w", err)
 	}
@@ -117,24 +123,31 @@ func openAppend(path string) (*os.File, error) {
 func (s *fileSink) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.f == nil {
+	if s.closed || s.f == nil {
 		return 0, os.ErrClosed
 	}
 	return s.f.Write(p)
 }
 
-// reopen opens the path again and swaps it in, so lines written from now on
-// land in the new file. The old descriptor is closed afterwards: a line being
-// written concurrently completes against it.
+// reopen opens the path again and swaps it in under the mutex so concurrent
+// Reopen/Close calls never resurrect a closed file descriptor.
 func (s *fileSink) reopen() error {
-	f, err := openAppend(s.path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return os.ErrClosed
+	}
+	if dir := filepath.Dir(s.absPath); dir != "" {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("create log directory %s: %w", dir, err)
+		}
+	}
+	f, err := openAppend(s.absPath)
 	if err != nil {
 		return fmt.Errorf("reopen %s: %w", s.path, err)
 	}
-	s.mu.Lock()
 	old := s.f
 	s.f = f
-	s.mu.Unlock()
 	if old == nil {
 		return nil
 	}
@@ -144,6 +157,10 @@ func (s *fileSink) reopen() error {
 func (s *fileSink) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	if s.f == nil {
 		return nil
 	}
